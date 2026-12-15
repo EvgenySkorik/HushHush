@@ -143,6 +143,12 @@ class MainWindow(QMainWindow):
         delete_shortcut = QShortcut(QKeySequence.Delete, self.table)
         delete_shortcut.activated.connect(self._delete_record)
 
+        up_shortcut = QShortcut(QKeySequence("Ctrl+Up"), self.table)
+        up_shortcut.activated.connect(self._move_up)
+
+        down_shortcut = QShortcut(QKeySequence("Ctrl+Down"), self.table)
+        down_shortcut.activated.connect(self._move_down)
+
         # нижняя панель: счётчик + вверх/вниз + удалить
         bottom = QHBoxLayout()
         self.counter = QLabel("Всего записей: 0")
