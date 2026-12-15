@@ -9,3 +9,9 @@ wheels/
 
 # Virtual environments
 .venv
+
+data.db
+data.db.bak
+salt.bin
+*.hush
+.data_*.tmp

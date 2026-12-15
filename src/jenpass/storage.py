@@ -1,8 +1,8 @@
 import json
 import os
 import shutil
-import tempfile
 import sys
+import tempfile
 
 from jenpass import crypto
 
@@ -22,17 +22,37 @@ def _path(name: str, base_dir: str | None = None) -> str:
     return os.path.join(base_dir or _app_dir(), name)
 
 
+def _fsync_dir(path: str) -> None:
+    """Durability rename/create. На Windows os.fsync на директорию не поддерживается — best effort."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
 def load_salt(base_dir: str | None = None) -> bytes:
-    path = _path(SALT_FILE, base_dir)   # ← обязательно передаём base_dir
-    if os.path.exists(path):
-        with open(path, "rb") as f:
-            return f.read()
-    salt = crypto.generate_salt()
-    with open(path, "wb") as f:
-        f.write(salt)
-        f.flush()
-        os.fsync(f.fileno())
-    return salt
+    path = _path(SALT_FILE, base_dir)
+    # Вместо TOCTOU (exists → read / exists → create) — атомарное создание 'xb'.
+    while True:
+        try:
+            with open(path, "rb") as f:
+                return f.read()
+        except FileNotFoundError:
+            pass
+        try:
+            salt = crypto.generate_salt()
+            with open(path, "xb") as f:   # 'x' — атомарный create-if-not-exists
+                f.write(salt)
+                f.flush()
+                os.fsync(f.fileno())
+            _fsync_dir(os.path.dirname(path) or ".")
+            return salt
+        except FileExistsError:
+            continue  # другой процесс успел создать соль — перечитаем его
 
 
 def load_records(master_password: str, base_dir: str | None = None) -> list[dict]:
@@ -81,10 +101,12 @@ def save_records(records: list[dict], master_password: str, base_dir: str | None
             shutil.copy2(data_path, _path(BACKUP_FILE, base_dir))
 
         os.replace(tmp_path, data_path)
+        _fsync_dir(dir_name)  # rename должен пережить потерю питания (POSIX; Windows — best effort)
     except Exception:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
         raise
+
 
 def export_encrypted(records: list[dict], master_password: str, path: str) -> None:
     """Шифрует записи и пишет в указанный файл (формат .hush)."""
@@ -100,11 +122,37 @@ def export_encrypted(records: list[dict], master_password: str, path: str) -> No
         json.dump(payload, f)
 
 
+def _normalize_records(raw: object) -> list[dict]:
+    """Валидирует структуру записей на границе (импорт/загрузка)."""
+    if not isinstance(raw, list):
+        raise ValueError("Неверная структура файла: ожидался список записей.")
+    out = []
+    for r in raw:
+        if not isinstance(r, dict):
+            raise ValueError("Неверный формат записи: ожидался объект.")
+        rec = {
+            "service": str(r.get("service", "")),
+            "login": str(r.get("login", "")),
+            "password": str(r.get("password", "")),
+            "note": str(r.get("note", "")),
+        }
+        if r.get("id"):
+            rec["id"] = str(r["id"])
+        out.append(rec)
+    return out
+
+
 def import_encrypted(path: str, master_password: str) -> list[dict]:
     """Читает .hush и возвращает список записей. Бросает InvalidToken при неверном пароле."""
-    with open(path, "r", encoding="utf-8") as f:
-        payload = json.load(f)
-    salt = bytes.fromhex(payload["salt"])
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+        salt = bytes.fromhex(payload["salt"])
+        token = payload["data"].encode("ascii")
+    except (KeyError, TypeError, ValueError, AttributeError) as e:
+        raise ValueError("Файл имеет неверный формат (.hush).") from e
+    if len(salt) != crypto.SALT_SIZE:
+        raise ValueError("Некорректный размер соли в файле.")
     key = crypto.derive_key(master_password, salt)
-    decrypted = crypto.decrypt(payload["data"].encode("ascii"), key)
-    return json.loads(decrypted.decode("utf-8"))
+    decrypted = crypto.decrypt(token, key)
+    return _normalize_records(json.loads(decrypted.decode("utf-8")))

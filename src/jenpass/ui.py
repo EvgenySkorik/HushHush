@@ -77,15 +77,24 @@ class MainWindow(QMainWindow):
         self.records: list[dict] = storage.load_records(master_password)
         self._loading = False
 
-        # миграция старых записей без id
-        for rec in self.records:
-            if "id" not in rec:
-                rec["id"] = str(uuid.uuid4())
+        # миграция старых записей без id + гарантия уникальности
+        self._ensure_unique_ids()
 
         self.setWindowTitle("HushHush")
         self.resize(900, 600)
         self._build_ui()
         self._refresh_table()
+
+    def _ensure_unique_ids(self) -> None:
+        """Каждая запись обязана иметь уникальный id — иначе ломается
+        сопоставление строк таблицы через UserRole."""
+        seen = set()
+        for r in self.records:
+            rid = r.get("id")
+            if not rid or rid in seen:
+                rid = str(uuid.uuid4())
+                r["id"] = rid
+            seen.add(rid)
 
     # ---------- построение интерфейса ----------
     def _build_ui(self):
@@ -173,9 +182,11 @@ class MainWindow(QMainWindow):
                 item = QTableWidgetItem(value)
                 if key != "password":
                     item.setFlags(item.flags() | Qt.ItemIsEditable)
+                else:
+                    item.setToolTip("Двойной клик — посмотреть и изменить")
                 if col == 0:
                     item.setData(Qt.UserRole, rec.get("id"))
-                item.setToolTip(full)
+                    item.setToolTip(full)
                 self.table.setItem(row, col, item)
 
         self.counter.setText(f"Всего записей: {len(self.records)}")
@@ -216,15 +227,13 @@ class MainWindow(QMainWindow):
                 self._save()
                 return
 
-    def _visible_records(self) -> list[dict]:
-        """Возвращает записи в том порядке, в котором они отображены в таблице."""
+    def _filtered(self) -> list[dict]:
+        """Записи в том порядке, в котором они показаны в таблице (с учётом поиска)."""
         query = self.search.text().strip().lower()
-        result = []
-        for rec in self.records:
-            if query and query not in " ".join(str(v) for v in rec.values()).lower():
-                continue
-            result.append(rec)
-        return result
+        if not query:
+            return list(self.records)
+        return [rec for rec in self.records
+                if query in " ".join(str(v) for v in rec.values()).lower()]
 
     # ---------- действия ----------
     def _add_record(self):
@@ -241,43 +250,70 @@ class MainWindow(QMainWindow):
         if rec is None:
             return
         confirm = QMessageBox.question(
-            self, "Удалить", f"Удалить запись «{rec.get('service', '')}»?"
+            self, "Удалить", f"Удалить запись «{rec.get('service', '')}»?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
         )
         if confirm == QMessageBox.Yes:
             self.records.remove(rec)
             self._save()
             self._refresh_table()
 
-    def _move_up(self):
+    def _move(self, delta: int) -> None:
+        """Перемещение относительно видимых (отфильтрованных) соседей."""
         rec = self._selected_record()
         if rec is None:
             return
-        idx = next((i for i, r in enumerate(self.records) if r is rec), None)
-        if idx is None or idx <= 0:
+        visible = self._filtered()
+        pos = next((i for i, r in enumerate(visible) if r is rec), None)
+        if pos is None:
             return
-        self.records[idx], self.records[idx - 1] = self.records[idx - 1], self.records[idx]
-        self._save()
+        nbr_pos = pos + delta
+        if not (0 <= nbr_pos < len(visible)):
+            return
+        i, j = self.records.index(rec), self.records.index(visible[nbr_pos])
+        self.records[i], self.records[j] = self.records[j], self.records[i]
+        if not self._save():
+            self.records[i], self.records[j] = self.records[j], self.records[i]
+            return
         self._refresh_table()
-        self.table.selectRow(idx - 1)
+        self.table.selectRow(nbr_pos)
+
+    def _move_up(self):
+        self._move(-1)
 
     def _move_down(self):
-        rec = self._selected_record()
-        if rec is None:
-            return
-        idx = next((i for i, r in enumerate(self.records) if r is rec), None)
-        if idx is None or idx >= len(self.records) - 1:
-            return
-        self.records[idx], self.records[idx + 1] = self.records[idx + 1], self.records[idx]
-        self._save()
-        self._refresh_table()
-        self.table.selectRow(idx + 1)
+        self._move(+1)
 
-    def _save(self):
-        storage.save_records(self.records, self.master_password)
+    def _save(self) -> bool:
+        """Централизованная обработка ошибок записи."""
+        try:
+            storage.save_records(self.records, self.master_password)
+            return True
+        except Exception as e:
+            QMessageBox.critical(
+                self, "Ошибка сохранения",
+                f"Изменения НЕ сохранены на диск:\n{e}\n\n"
+                "Проверьте подключение носителя и свободное место.",
+            )
+            return False
 
     def closeEvent(self, event):
-        """Гарантированное сохранение при закрытии."""
-        self._save()
+        """Сохраняем только если закрытие действительно подтверждено Qt."""
+        if not event.isAccepted():
+            super().closeEvent(event)
+            return
+        try:
+            if not self._save():
+                answer = QMessageBox.question(
+                    self, "Закрытие",
+                    "База не была сохранена. Закрыть всё равно?",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+                )
+                if answer != QMessageBox.Yes:
+                    event.ignore()
+        except Exception as e:
+            QMessageBox.critical(self, "Ошибка", f"Не удалось корректно завершить работу:\n{e}")
+            event.ignore()
         super().closeEvent(event)
 
     def _export(self):
@@ -323,11 +359,18 @@ class MainWindow(QMainWindow):
         msg.addButton("Отмена", QMessageBox.RejectRole)
         msg.exec()
 
+        previous = self.records
         if msg.clickedButton() == replace_btn:
+            warn = QMessageBox.question(
+                self, "Импорт",
+                f"Текущие {len(self.records)} записей будут удалены и заменены "
+                f"импортируемыми ({len(imported)}). Продолжить?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            )
+            if warn != QMessageBox.Yes:
+                return
             self.records = imported
-            for rec in self.records:
-                if "id" not in rec:
-                    rec["id"] = str(uuid.uuid4())
+            self._ensure_unique_ids()
         elif msg.clickedButton() == add_btn:
             existing = {(r.get("service"), r.get("login")) for r in self.records}
             added = 0
@@ -337,17 +380,20 @@ class MainWindow(QMainWindow):
                 if key in existing:
                     skipped += 1
                     continue
-                r.setdefault("id", str(uuid.uuid4()))
                 self.records.append(r)
                 existing.add(key)
                 added += 1
+            self._ensure_unique_ids()
             QMessageBox.information(
                 self, "Импорт", f"Добавлено: {added}, пропущено дубликатов: {skipped}."
             )
         else:
             return
 
-        self._save()
+        if not self._save():
+            self.records = previous
+            self._refresh_table()
+            return
         self._refresh_table()
 
     def _on_cell_double_clicked(self, row, col):

@@ -11,9 +11,9 @@ from jenpass.ui import MainWindow
 class MasterPasswordDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Moms-passwords!")
+        self.setWindowTitle("HushHush")
         self.setFixedWidth(360)
-        self.setWindowFlag(Qt.WindowContextHelpButtonHint, False)  # убрать «?» в заголовке
+        self.setWindowFlag(Qt.WindowContextHelpButtonHint, False)
 
         self.edit = QLineEdit()
         self.edit.setEchoMode(QLineEdit.Password)
@@ -27,6 +27,7 @@ class MasterPasswordDialog(QDialog):
         layout.addWidget(QLabel("Введите мастер-пароль:"))
         layout.addWidget(self.edit)
         layout.addWidget(buttons)
+        self.edit.setFocus()
 
     def password(self) -> str:
         return self.edit.text()
@@ -53,11 +54,22 @@ def main():
         if password is None:
             sys.exit(0)
 
+        if not password:
+            QMessageBox.warning(None, "Ошибка", "Мастер-пароль не может быть пустым.")
+            continue
+
         try:
             storage.load_records(password)
             break
         except crypto.InvalidToken:
             QMessageBox.warning(None, "Ошибка", "Неверный мастер-пароль. Попробуйте снова.")
+        except Exception as e:
+            QMessageBox.critical(
+                None, "Ошибка",
+                f"Не удалось открыть базу данных:\n{e}\n\n"
+                "Проверьте, что файлы data.db и salt.bin целы и доступны.",
+            )
+            sys.exit(1)
 
     window = MainWindow(password)
     window.show()
