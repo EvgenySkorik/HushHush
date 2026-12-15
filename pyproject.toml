@@ -1,0 +1,26 @@
+[project]
+name = "jenpass"
+version = "0.1.0"
+description = "Storage for your passes"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "cryptography>=51.0.1",
+    "pyside6>=6.12.1",
+]
+
+[project.scripts]
+jenpass = "jenpass.main:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/jenpass"]
+
+[dependency-groups]
+dev = [
+    "pyinstaller>=6.22.3",
+    "pytest>=9.2.0",
+]
